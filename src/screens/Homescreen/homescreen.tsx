@@ -1,501 +1,377 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
-  View,
-  Text,
-  TouchableOpacity,
-  ActivityIndicator,
-  Modal,
-  StyleSheet,
-  Platform,
+  View, Text, TouchableOpacity, ActivityIndicator,
+  StyleSheet, AppState, Animated, Easing,
 } from 'react-native';
-import { Camera, useCameraDevice, PhotoFile } from 'react-native-vision-camera';
+import { Camera, useCameraDevice } from 'react-native-vision-camera';
 import { Icon } from 'react-native-elements';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { styles } from '../Homescreen/homescreen.styles';
+import { styles } from './homescreen.styles';
 import { RootStackParamList } from '../../../navigation/types';
 import { useIsFocused } from '@react-navigation/native';
 import UniversalModal, { UniversalModalProps } from '../../components/UniversalModal';
 import MenuButton from '../../screens/AppDrawer/MenuButton';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { AppState } from 'react-native';
 import Tts from 'react-native-tts';
 
-// ======= CONFIG: set your VPS endpoint here =======
 const VPS_UPLOAD_URL = 'http://148.66.155.196:6900/mark_attendance';
-const VPS_LOGOUT_URL = 'http://148.66.155.196:6900/logout';
-const todayKey = () => {
-  // local date key, ex: 2026-01-29
-  const d = new Date();
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
-};
+const VPS_LOGOUT_URL  = 'http://148.66.155.196:6900/logout';
 
+const AUTO_SCAN_INTERVAL_MS  = 3000;
+const COOLDOWN_AFTER_MARK_MS = 12000;
+const COOLDOWN_AFTER_MISS_MS = 1500;
+
+const todayKey = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+};
 const CAPTURE_KEY = (day: string) => `attendance:capturePaths:${day}`;
-// ================================================
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Home'>;
 
+const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
+  const [cameraReady, setCameraReady]       = useState(false);
+  const [hasPermission, setHasPermission]   = useState<boolean | null>(null);
+  const [capturing, setCapturing]           = useState(false);
+  const [loggingOut, setLoggingOut]         = useState(false);
+  const [imagePaths, setImagePaths]         = useState<string[]>([]);
+  const [scanStatus, setScanStatus]         = useState<'scanning'|'cooldown'|'idle'>('idle');
+  const [lastMarkedName, setLastMarkedName] = useState<string | null>(null);
 
-const HomeScreen: React.FC<Props> = ({ navigation }) => {
-
-  const [cameraReady, setCameraReady] = useState(false);
- const [hasPermission, setHasPermission] = useState<boolean | null>(null); // null = checking
-  const [capturing, setCapturing] = useState(false);
-  const [imagePaths, setImagePaths] = useState<string[]>([]);
+  const camera    = useRef<Camera>(null);
   const isFocused = useIsFocused();
-  const [loggingOut, setLoggingOut] = useState(false);
-  const camera = useRef<Camera>(null);
+
+  const scanIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const cooldownRef     = useRef<ReturnType<typeof setTimeout>  | null>(null);
+  const isScanningRef   = useRef(false);
+  const inCooldownRef   = useRef(false);
+
+  // ── Animations ──────────────────────────────────────────────────────────
+  const pulseAnim   = useRef(new Animated.Value(1)).current;
+  const rotateAnim  = useRef(new Animated.Value(0)).current;
+  const successAnim = useRef(new Animated.Value(0)).current;
+  const scanLineAnim = useRef(new Animated.Value(0)).current;
+
+  const [uModal, setUModal]     = useState<Omit<UniversalModalProps, 'visible'>>({ kind: 'info', title: '', message: '' });
+  const [uVisible, setUVisible] = useState(false);
+  const mode = route.params?.mode ?? 'punchIn';
+
+  // Live clock state
+  const [timeStr, setTimeStr] = useState('');
+  const [dateStr, setDateStr] = useState('');
 
   useEffect(() => {
-  Tts.setDucking(true);
+    const tick = () => {
+      const now = new Date();
+      setTimeStr(now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+      setDateStr(now.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }));
+    };
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => clearInterval(t);
+  }, []);
 
-  Tts.getInitStatus()
-    .then(() => {
-      // Hindi first (India)
-      Tts.setDefaultLanguage('hi-IN')
-        .catch(() => {
-          // fallback to English if Hindi not available
-          Tts.setDefaultLanguage('en-IN').catch(() => {});
-        });
+  useEffect(() => {
+    // Gentle pulse on the oval
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, { toValue: 1.025, duration: 1600, useNativeDriver: true, easing: Easing.inOut(Easing.sin) }),
+        Animated.timing(pulseAnim, { toValue: 1,     duration: 1600, useNativeDriver: true, easing: Easing.inOut(Easing.sin) }),
+      ])
+    );
+    pulse.start();
 
-      // Hindi sounds better slightly slower
-      Tts.setDefaultRate(0.85, true);
-    })
-    .catch(() => {});
+    // Spinning arc
+    const rotate = Animated.loop(
+      Animated.timing(rotateAnim, { toValue: 1, duration: 2200, useNativeDriver: true, easing: Easing.linear })
+    );
+    rotate.start();
 
-  return () => {
-    Tts.stop();
-  };
-}, []);
+    // Scan line sweep
+    const scanLine = Animated.loop(
+      Animated.sequence([
+        Animated.timing(scanLineAnim, { toValue: 1, duration: 1800, useNativeDriver: true, easing: Easing.inOut(Easing.quad) }),
+        Animated.timing(scanLineAnim, { toValue: 0, duration: 0,    useNativeDriver: true }),
+      ])
+    );
+    scanLine.start();
 
-useEffect(() => {
-  const sub = AppState.addEventListener('change', (state) => {
-    if (state === 'active') {
-      checkOnlyCameraPermission();
-    }
-  });
-  return () => sub.remove();
-}, []);
+    return () => { pulse.stop(); rotate.stop(); scanLine.stop(); };
+  }, []);
 
-  // NEW: Universal modal state
-  const [uModal, setUModal] = useState<Omit<UniversalModalProps, 'visible'>>({
-    kind: 'info',
-    title: '',
-    message: '',
-  });
-  const [uVisible, setUVisible] = useState(false);
+  const triggerSuccess = useCallback(() => {
+    successAnim.setValue(0);
+    Animated.spring(successAnim, { toValue: 1, useNativeDriver: true, tension: 60, friction: 6 }).start();
+  }, [successAnim]);
 
-  const loadTodayCaptures = async () => {
-  try {
-    const key = CAPTURE_KEY(todayKey());
-    const raw = await AsyncStorage.getItem(key);
-    const arr = raw ? (JSON.parse(raw) as string[]) : [];
-    setImagePaths(Array.isArray(arr) ? arr : []);
-  } catch (e) {
-    // fail silently (don’t break camera screen)
-    setImagePaths([]);
-  }
-};
+  const spin = rotateAnim.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
 
-const saveTodayCaptures = async (paths: string[]) => {
-  try {
-    const key = CAPTURE_KEY(todayKey());
-    await AsyncStorage.setItem(key, JSON.stringify(paths));
-  } catch (e) {
-    // ignore
-  }
-};
-
-  const openUModal = (cfg: Omit<UniversalModalProps, 'visible'>) => {
+  const openUModal = useCallback((cfg: Omit<UniversalModalProps, 'visible'>) => {
     setUModal({
       dismissible: true,
       ...cfg,
-      // ensure buttons close the modal before custom handlers
-      primaryButton: cfg.primaryButton
-        ? {
-            ...cfg.primaryButton,
-            onPress: () => {
-              setUVisible(false);
-              cfg.primaryButton?.onPress?.();
-            },
-          }
-        : undefined,
-      secondaryButton: cfg.secondaryButton
-        ? {
-            ...cfg.secondaryButton,
-            onPress: () => {
-              setUVisible(false);
-              cfg.secondaryButton?.onPress?.();
-            },
-          }
-        : undefined,
+      primaryButton: cfg.primaryButton ? {
+        ...cfg.primaryButton,
+        onPress: () => { setUVisible(false); cfg.primaryButton?.onPress?.(); },
+      } : undefined,
+      secondaryButton: cfg.secondaryButton ? {
+        ...cfg.secondaryButton,
+        onPress: () => { setUVisible(false); cfg.secondaryButton?.onPress?.(); },
+      } : undefined,
     });
     setUVisible(true);
-  };
+  }, []);
 
-  // In your setup, devices is an array
-  const device = useCameraDevice('front');
+  const loadTodayCaptures = useCallback(async () => {
+    try {
+      const raw = await AsyncStorage.getItem(CAPTURE_KEY(todayKey()));
+      const arr = raw ? (JSON.parse(raw) as string[]) : [];
+      setImagePaths(Array.isArray(arr) ? arr : []);
+    } catch { setImagePaths([]); }
+  }, []);
 
-  
+  const saveTodayCaptures = useCallback(async (paths: string[]) => {
+    try { await AsyncStorage.setItem(CAPTURE_KEY(todayKey()), JSON.stringify(paths)); }
+    catch {}
+  }, []);
 
-  const checkOnlyCameraPermission = async () => {
-  try {
-    const status = await Camera.getCameraPermissionStatus();
-    setHasPermission(status === 'granted');
-  } catch (e) {
-    setHasPermission(false);
-  }
-};
+  const checkOnlyCameraPermission = useCallback(async () => {
+    try {
+      const s = await Camera.getCameraPermissionStatus();
+      setHasPermission(s === 'granted');
+    } catch { setHasPermission(false); }
+  }, []);
 
-const requestCameraPermission = async () => {
-  try {
-    const newStatus = await Camera.requestCameraPermission();
-    setHasPermission(newStatus === 'granted');
-  } catch (e) {
-    setHasPermission(false);
-  }
-};
+  const requestCameraPermission = useCallback(async () => {
+    try {
+      const s = await Camera.requestCameraPermission();
+      setHasPermission(s === 'granted');
+    } catch { setHasPermission(false); }
+  }, []);
 
-  const handleLogout = async () => {
-  if (!device || !cameraReady) {
-    openUModal({
-      kind: 'info',
-      title: 'Camera not ready',
-      message: 'Please wait until the camera is ready…',
-    });
-    return;
-  }
-
-  if (hasPermission !== true) {
-  await requestCameraPermission();
-  return;
-}
-
-  try {
-    setLoggingOut(true);
-
-    const photo: PhotoFile | undefined = await camera.current?.takePhoto({});
-    if (!photo?.path) {
-      openUModal({
-        kind: 'error',
-        title: 'Capture Failed',
-        message: 'Failed to capture image.',
-      });
-      return;
-    }
-
-    const fileUri = photo.path.startsWith('file://') ? photo.path : `file://${photo.path}`;
-    const filename = `logout-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
-
+  const submitPhotoForAttendance = useCallback(async (
+    photoPath: string,
+    silent: boolean,
+  ): Promise<boolean> => {
+    const fileUri  = photoPath.startsWith('file://') ? photoPath : `file://${photoPath}`;
+    const filename = `frame-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
     const form = new FormData();
-    form.append(
-      'file',
-      { uri: fileUri, name: filename, type: 'image/jpeg' } as any
-    );
+    form.append('file', { uri: fileUri, name: filename, type: 'image/jpeg' } as any);
 
-    const res = await fetch(VPS_LOGOUT_URL, { method: 'POST', body: form });
+    const res  = await fetch(VPS_UPLOAD_URL, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
 
-    console.log('Logout response:', data);
+    if (!res.ok)       throw new Error(data?.message || `Upload failed (${res.status})`);
+    if (!data?.status) throw new Error('Invalid server response');
 
-    if (!res.ok) {
-      throw new Error(data?.message || `Logout failed (${res.status})`);
+    switch (data.status) {
+      case 'marked': {
+        const shownId   = data.user_id   ?? data.person_id;
+        const shownName = data.person_name ?? data.name ?? null;
+        const serverMsg = data.message || 'Punch-in marked successfully.';
+        const already   = serverMsg.toLowerCase().includes('already checked in');
+        setLastMarkedName(shownName);
+        triggerSuccess();
+        Tts.stop();
+        if (already) {
+          Tts.speak(shownName ? `${shownName} जी, आपकी उपस्थिति पहले से दर्ज है।` : 'आपकी उपस्थिति पहले से दर्ज है।');
+          openUModal({ kind: 'info', title: 'Already Punched In', message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}` });
+        } else {
+          Tts.speak(shownName ? `${shownName} जी, आपकी आज की उपस्थिति सफलतापूर्वक दर्ज कर ली गई है।` : 'आपकी उपस्थिति सफलतापूर्वक दर्ज कर ली गई है।');
+          openUModal({ kind: 'success', title: '✓ Punched In Successfully', message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}` });
+        }
+        return true;
+      }
+      case 'no_face': return false;
+      case 'no_match':
+      case 'low_confidence': {
+        if (!silent) openUModal({ kind: 'warning', title: '⚠ Face Not Recognised', message: `${data?.best?.person_name ? `Name: ${data.best.person_name}\n` : ''}${data?.best?.person_id ? `ID: ${data.best.person_id}\n` : ''}${data.message || 'Attendance could not be marked.'}` });
+        return false;
+      }
+      default:
+        if (!silent) openUModal({ kind: 'error', title: '✕ Error', message: data.message || 'Something went wrong.' });
+        return false;
     }
+  }, [openUModal, triggerSuccess]);
 
-    if (!data || !data.status) {
-      throw new Error('Invalid server response');
-    }
+  const submitPhotoForLogout = useCallback(async (
+    photoPath: string,
+    silent: boolean,
+  ): Promise<boolean> => {
+    const fileUri  = photoPath.startsWith('file://') ? photoPath : `file://${photoPath}`;
+    const filename = `logout-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
+    const form = new FormData();
+    form.append('file', { uri: fileUri, name: filename, type: 'image/jpeg' } as any);
+
+    const res  = await fetch(VPS_LOGOUT_URL, { method: 'POST', body: form });
+    const data = await res.json().catch(() => null);
+
+    if (!res.ok)       throw new Error(data?.message || `Logout failed (${res.status})`);
+    if (!data?.status) throw new Error('Invalid server response');
 
     switch (data.status) {
       case 'logged_out': {
-        const shownId = data.user_id ?? data.person_id;
+        const shownId   = data.user_id   ?? data.person_id;
         const shownName = data.person_name ?? data.name ?? null;
-
+        const serverMsg = data.message || 'Punch-out marked successfully.';
+        const already   = serverMsg.toLowerCase().includes('already logged out');
+        setLastMarkedName(shownName);
+        triggerSuccess();
         Tts.stop();
-        const serverMsg: string = data.message || 'Logout marked successfully.';
-const already = serverMsg.toLowerCase().includes('already logged out');
-
-Tts.stop();
-
-if (already) {
-  // ✅ already logged out
-  if (shownName) {
-    Tts.speak(`${shownName} जी, आपका लॉगआउट पहले से दर्ज है।`);
-  } else {
-    Tts.speak('आपका लॉगआउट पहले से दर्ज है।');
-  }
-
-  openUModal({
-    kind: 'info',
-    title: 'Already Logged Out',
-    message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}`,
-  });
-} else {
-  // ✅ newly logged out
-  if (shownName) {
-    Tts.speak(`${shownName} जी, आपका लॉगआउट सफलतापूर्वक हो गया है।`);
-  } else {
-    Tts.speak('आपका लॉगआउट सफलतापूर्वक हो गया है।');
-  }
-
-  openUModal({
-    kind: 'success',
-    title: 'Logout Marked',
-    message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}`,
-  });
-}
-        break;
+        if (already) {
+          Tts.speak(shownName ? `${shownName} जी, आपका लॉगआउट पहले से दर्ज है।` : 'आपका लॉगआउट पहले से दर्ज है।');
+          openUModal({ kind: 'info', title: 'Already Punched Out', message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}` });
+        } else {
+          Tts.speak(shownName ? `${shownName} जी, आपका लॉगआउट सफलतापूर्वक हो गया है।` : 'आपका लॉगआउट सफलतापूर्वक हो गया है।');
+          openUModal({ kind: 'success', title: '✓ Punched Out', message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}` });
+        }
+        return true;
       }
-
-      case 'no_face':
+      case 'no_face': return false;
       case 'no_match':
       case 'low_confidence': {
-        const bestName = data?.best?.person_name;
-        const bestId = data?.best?.person_id;
-
-        openUModal({
-          kind: 'warning',
-          title: 'Logout Not Marked',
-          message: `${bestName ? `Name: ${bestName}\n` : ''}${bestId ? `ID: ${bestId}\n` : ''}${
-            data.message || 'Logout could not be marked.'
-          }`,
-        });
-        break;
+        if (!silent) openUModal({ kind: 'warning', title: '⚠ Punch-out Failed', message: `${data?.best?.person_name ? `Name: ${data.best.person_name}\n` : ''}${data?.best?.person_id ? `ID: ${data.best.person_id}\n` : ''}${data.message || 'Could not be marked.'}` });
+        return false;
       }
-
       default:
-        openUModal({
-          kind: 'error',
-          title: 'Error',
-          message: data.message || 'Something went wrong.',
-        });
+        if (!silent) openUModal({ kind: 'error', title: '✕ Error', message: data.message || 'Something went wrong.' });
+        return false;
     }
-  } catch (e: any) {
-    console.error('Logout error:', e);
-    openUModal({
-      kind: 'error',
-      title: 'Logout Error',
-      message: e?.message ?? 'Failed to logout.',
-    });
-  } finally {
-    setLoggingOut(false);
-  }
-};
+  }, [openUModal, triggerSuccess]);
 
-  // ---- Capture + Upload (no video recording) ----
-  const handleCaptureImage = async () => {
-    if (!device || !cameraReady) {
-      openUModal({
-        kind: 'info',
-        title: 'Camera not ready',
-        message: 'Please wait until the camera is ready…',
-      });
-      return;
-    }
+  const device = useCameraDevice('front');
 
-    if (hasPermission !== true) {
-  await requestCameraPermission();
-  return;
-}
+  const startCooldown = useCallback((ms: number) => {
+    inCooldownRef.current = true;
+    setScanStatus('cooldown');
+    if (cooldownRef.current) clearTimeout(cooldownRef.current);
+    cooldownRef.current = setTimeout(() => {
+      inCooldownRef.current = false;
+      setScanStatus('scanning');
+    }, ms);
+  }, []);
 
+  const doAutoScan = useCallback(async () => {
+    if (isScanningRef.current || inCooldownRef.current || !cameraReady || hasPermission !== true) return;
+    isScanningRef.current = true;
     try {
-      setCapturing(true);
-
-      const photo: PhotoFile | undefined = await camera.current?.takePhoto({});
-
-      if (!photo?.path) {
-        setCapturing(false);
-        openUModal({
-          kind: 'error',
-          title: 'Capture Failed',
-          message: 'Failed to capture image.',
-        });
-        return;
-      }
-
-      setImagePaths((prev) => {
-  const updated = [...prev, photo.path];
-  saveTodayCaptures(updated);
-  return updated;
-});
-
-      const fileUri = photo.path.startsWith('file://') ? photo.path : `file://${photo.path}`;
-      const filename = `frame-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
-
-      const form = new FormData();
-      form.append(
-        'file',
-        {
-          uri: fileUri,
-          name: filename,
-          type: 'image/jpeg',
-        } as any
-      );
-
-      const res = await fetch(VPS_UPLOAD_URL, {
-  method: 'POST',
-  body: form,
-});
-
-const data = await res.json().catch(() => null);
-console.log('Server response:', data);
-
-if (!res.ok) {
-  throw new Error(data?.message || `Upload failed (${res.status})`);
-}
-
-if (!data || !data.status) {
-  throw new Error('Invalid server response');
-}
-
-     switch (data.status) {
-  case 'marked': {
-  const shownId = data.user_id ?? data.person_id;
-  const shownName = data.person_name ?? data.name ?? null;
-   console.log('Attendance marked for:', shownName, shownId);
-  Tts.stop();
-
-  // Optional: speak name too (Hindi/English mix)
-  const serverMsg: string = data.message || 'Attendance marked successfully.';
-const already = serverMsg.toLowerCase().includes('already checked in');
-
-Tts.stop();
-
-if (already) {
-  // ✅ already marked today
-  if (shownName) {
-    Tts.speak(`${shownName} जी, आपकी उपस्थिति पहले से दर्ज है।`);
-  } else {
-    Tts.speak('आपकी उपस्थिति पहले से दर्ज है।');
-  }
-
-  openUModal({
-    kind: 'info',
-    title: 'Already Marked',
-    message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}`,
-  });
-} else {
-  // ✅ newly marked
-  if (shownName) {
-    Tts.speak(`${shownName} जी, आपकी आज की उपस्थिति सफलतापूर्वक दर्ज कर ली गई है।`);
-  } else {
-    Tts.speak('आपकी उपस्थिति सफलतापूर्वक दर्ज कर ली गई है।');
-  }
-
-  openUModal({
-    kind: 'success',
-    title: 'Attendance Marked',
-    message: `${shownName ? `Name: ${shownName}\n` : ''}ID: ${shownId}\n${serverMsg}`,
-  });
-}
-  break;
-}
-
-  case 'no_face':
-  case 'no_match':
-case 'low_confidence': {
-  const bestName = data?.best?.person_name;
-  const bestId = data?.best?.person_id;
-
-  openUModal({
-    kind: 'warning',
-    title: 'Not Marked',
-    message: `${bestName ? `Name: ${bestName}\n` : ''}${bestId ? `ID: ${bestId}\n` : ''}${
-      data.message || 'Attendance could not be marked.'
-    }`,
-  });
-  break;
-}
-
-  default:
-    openUModal({
-      kind: 'error',
-      title: 'Error',
-      message: data.message || 'Something went wrong.',
-    });
-}
-
-    } catch (error: any) {
-      console.error('Capture/Upload error:', error);
-      openUModal({
-        kind: 'error',
-        title: 'Upload Error',
-        message: error?.message ?? 'Failed to upload image.',
-      });
+      const photo = await camera.current?.takePhoto({});
+      if (!photo?.path) return;
+      setImagePaths(prev => { const u = [...prev, photo.path]; saveTodayCaptures(u); return u; });
+      const success = mode === 'punchIn'
+        ? await submitPhotoForAttendance(photo.path, true)
+        : await submitPhotoForLogout(photo.path, true);
+      startCooldown(success ? COOLDOWN_AFTER_MARK_MS : COOLDOWN_AFTER_MISS_MS);
+    } catch (err) {
+      console.warn('[auto-scan] error:', err);
     } finally {
-      setCapturing(false);
+      isScanningRef.current = false;
     }
+  }, [cameraReady, hasPermission, mode, saveTodayCaptures, submitPhotoForAttendance, submitPhotoForLogout, startCooldown]);
+
+  const startScanning = useCallback(() => {
+    if (scanIntervalRef.current) return;
+    setScanStatus('scanning');
+    scanIntervalRef.current = setInterval(doAutoScan, AUTO_SCAN_INTERVAL_MS);
+  }, [doAutoScan]);
+
+  const stopScanning = useCallback(() => {
+    if (scanIntervalRef.current) { clearInterval(scanIntervalRef.current); scanIntervalRef.current = null; }
+    if (cooldownRef.current)     { clearTimeout(cooldownRef.current);      cooldownRef.current = null; }
+    inCooldownRef.current = false;
+    isScanningRef.current = false;
+    setScanStatus('idle');
+  }, []);
+
+  const handleGoBack = useCallback(() => {
+  stopScanning();
+  setUVisible(false);
+  Tts.stop();
+  navigation.replace('AttendanceMode');
+}, [navigation, stopScanning]);
+
+  useEffect(() => {
+    if (isFocused && cameraReady && hasPermission === true) startScanning();
+    else stopScanning();
+    return stopScanning;
+  }, [isFocused, cameraReady, hasPermission, startScanning, stopScanning]);
+
+  useEffect(() => {
+    Tts.setDucking(true);
+    Tts.getInitStatus().then(() => {
+      Tts.setDefaultLanguage('hi-IN').catch(() => Tts.setDefaultLanguage('en-IN').catch(() => {}));
+      Tts.setDefaultRate(0.85, true);
+    }).catch(() => {});
+    return () => { Tts.stop(); };
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', s => { if (s === 'active') checkOnlyCameraPermission(); });
+    return () => sub.remove();
+  }, [checkOnlyCameraPermission]);
+
+  useEffect(() => { if (isFocused) loadTodayCaptures(); }, [isFocused, loadTodayCaptures]);
+  useEffect(() => { checkOnlyCameraPermission(); }, [checkOnlyCameraPermission]);
+
+  const isScanning = scanStatus === 'scanning' && !capturing && !loggingOut;
+  const isCooldown = scanStatus === 'cooldown';
+
+  const ovalColor = () => {
+    if (capturing || loggingOut) return '#3B82F6';
+    if (isCooldown)   return '#F59E0B';
+    if (isScanning)   return '#22C55E';
+    if (!cameraReady) return '#4B5563';
+    return '#3B82F6';
   };
 
-  useEffect(() => {
-  checkOnlyCameraPermission();
-}, []);
+  const statusLabel = () => {
+    if (capturing || loggingOut) return 'Processing…';
+    if (!cameraReady)  return 'Initialising camera…';
+    if (isCooldown)    return 'Please wait…';
+    if (isScanning)    return mode === 'punchIn' ? 'Scanning for punch in…' : 'Scanning for punch out…';
+    return 'Ready';
+  };
 
-  useEffect(() => {
-  if (isFocused) {
-    loadTodayCaptures();
-  }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-}, [isFocused]);
+  // ── Permission / device guards ───────────────────────────────────────────
 
-  // ---- Early UI returns ----
-  // ---- Early UI returns ----
-if (hasPermission === null) {
-  return (
-    <View style={styles.container}>
-      <ActivityIndicator size="large" color="#1F2937" />
-      <Text style={styles.text}>Checking camera permission...</Text>
-    </View>
-  );
-}
-if (hasPermission === false) {
-  return (
-    <View style={styles.container}>
-      <Text style={styles.title}>Mark your Attendance</Text>
-
-      <TouchableOpacity
-        style={styles.card}
-       onPress={requestCameraPermission}  // IMPORTANT
-        activeOpacity={0.8}
-      >
-        <Icon name="camera" size={40} color="#1F2937" style={{ marginBottom: 10 }} />
-        <Text style={styles.cardTitle}>Permissions Required</Text>
-        <Text style={styles.cardSubtitle}>Tap to grant camera permission</Text>
-      </TouchableOpacity>
-
-      <TouchableOpacity
-        style={[styles.card, { marginTop: 20 }]}
-        onPress={() => navigation.navigate('Dashboard', { imagePaths })}
-        activeOpacity={0.8}
-      >
-        <Icon name="dashboard" size={40} color="#1F2937" style={{ marginBottom: 10 }} />
-        <Text style={styles.cardTitle}>Dashboard</Text>
-        <Text style={styles.cardSubtitle}>Go to your dashboard and settings</Text>
-      </TouchableOpacity>
-    </View>
-  );
-}
-
-  if (!device) {
+  if (hasPermission === null) {
     return (
       <View style={styles.container}>
-        <ActivityIndicator size="large" color="#1F2937" />
-        <Text style={styles.text}>Loading Camera...</Text>
-
-        <UniversalModal
-          visible={uVisible}
-          {...uModal}
-          onRequestClose={() => setUVisible(false)}
-        />
+        <ActivityIndicator size="large" color="#22C55E" />
+        <Text style={styles.text}>Checking camera permission…</Text>
       </View>
     );
   }
 
-  // ---- Main camera view (front camera, photo only) ----
+  if (hasPermission === false) {
+    return (
+      <View style={styles.container}>
+        <Text style={styles.title}>Attendance</Text>
+        <TouchableOpacity style={styles.permCard} onPress={requestCameraPermission} activeOpacity={0.8}>
+          <Icon name="camera" type="feather" size={40} color="#22C55E" style={{ marginBottom: 10 }} />
+          <Text style={styles.cardTitle}>Camera Permission Required</Text>
+          <Text style={styles.cardSubtitle}>Tap to grant access</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  if (!device) {
+    return (
+      <View style={styles.container}>
+        <ActivityIndicator size="large" color="#22C55E" />
+        <Text style={styles.text}>Loading Camera…</Text>
+        <UniversalModal visible={uVisible} {...uModal} onRequestClose={() => setUVisible(false)} />
+      </View>
+    );
+  }
+
+  const color = ovalColor();
+
   return (
-    <View style={{ flex: 1 }}>
+    <View style={{ flex: 1, backgroundColor: '#000' }}>
+
+      {/* Full-screen camera */}
       <Camera
         ref={camera}
         style={StyleSheet.absoluteFill}
@@ -505,89 +381,172 @@ if (hasPermission === false) {
         onInitialized={() => setCameraReady(true)}
         onError={(error) => {
           console.error('Camera Error:', error);
-          openUModal({
-            kind: 'error',
-            title: 'Camera Error',
-            message: error.message,
-          });
+          openUModal({ kind: 'error', title: 'Camera Error', message: error.message });
         }}
       />
 
-      
+      {/* Dark vignette overlay */}
+      <View style={styles.vignette} pointerEvents="none" />
 
-      <View style={styles.controlOverlay}>
-         <MenuButton />
-  {/* Bottom sheet */}
-  <View style={styles.sheetWrap}>
-    <View style={styles.sheet}>
-      <View style={styles.sheetHeader}>
-        <Text style={styles.sheetTitle}>Mark Attendance</Text>
-        <Text style={styles.sheetSubtitle}>
-          Align your face in the frame and tap Mark.
-        </Text>
-
-        <View style={styles.statusRow}>
-          <View style={styles.statusChip}>
-            <Icon
-              name={(capturing || loggingOut) ? 'cloud-upload' : cameraReady ? 'check-circle' : 'clock-o'}
-              type="font-awesome"
-              size={14}
-              color="#E5E7EB"
-            />
-            <Text style={styles.statusChipText}>
-              {(capturing || loggingOut) ? 'Uploading…' : cameraReady ? 'Ready' : 'Initializing…'}
-            </Text>
+      {/* ── Top bar ─────────────────────────────────────────────────────── */}
+      <View style={styles.topBar}>
+        <MenuButton />
+        <View style={styles.topRight}>
+          {/* LIVE / IDLE chip */}
+          <View style={[styles.liveChip, isScanning && styles.liveChipActive]}>
+            <Animated.View style={[
+              styles.liveDot,
+              isScanning && styles.liveDotActive,
+              isScanning && { opacity: pulseAnim },
+            ]} />
+            <Text style={styles.liveChipText}>{isScanning ? 'LIVE' : 'IDLE'}</Text>
           </View>
 
-          <Text style={{ color: '#D1D5DB', fontSize: 12, fontWeight: '600' }}>
-            {imagePaths.length} captures
+          {/* Mode badge */}
+          <View style={[
+            styles.modeBadge,
+            mode === 'punchIn' ? styles.modeBadgePunchIn : styles.modeBadgePunchOut,
+          ]}>
+            <Text style={[
+              styles.modeBadgeText,
+              mode === 'punchIn' ? styles.modeBadgeTextIn : styles.modeBadgeTextOut,
+            ]}>
+              {mode === 'punchIn' ? 'PUNCH IN' : 'PUNCH OUT'}
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      {/* ── Oval zone ───────────────────────────────────────────────────── */}
+      <View style={[styles.ovalZone, { paddingBottom: 50 }]} pointerEvents="none">
+
+        {/* Main oval frame */}
+        <Animated.View style={[
+          styles.ovalFrame,
+          { borderColor: color, shadowColor: color, transform: [{ scale: pulseAnim }] },
+        ]}>
+          {/* Scan sweep line — only while scanning */}
+          {isScanning && (
+            <Animated.View style={[
+              styles.scanLine,
+              {
+                transform: [{
+                  translateY: scanLineAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [-80, 80],
+                  }),
+                }],
+              },
+            ]} />
+          )}
+
+          {/* Corner accent ticks */}
+          <View style={[styles.cornerTL, { borderColor: color }]} />
+          <View style={[styles.cornerTR, { borderColor: color }]} />
+          <View style={[styles.cornerBL, { borderColor: color }]} />
+          <View style={[styles.cornerBR, { borderColor: color }]} />
+        </Animated.View>
+
+        {/* Spinning outer arc */}
+        {isScanning && (
+          <Animated.View style={[
+            styles.scanArc,
+            { borderTopColor: color, transform: [{ rotate: spin }] },
+          ]} />
+        )}
+
+        {/* Status pill */}
+        <View style={styles.ovalLabel}>
+          <View style={[styles.statusDot, { backgroundColor: color }]} />
+          <Text style={[styles.ovalLabelText, { color }]}>{statusLabel()}</Text>
+        </View>
+
+        {/* Success name badge */}
+        {lastMarkedName && (
+          <Animated.View style={[styles.nameBadge, { transform: [{ scale: successAnim }] }]}>
+            <View style={styles.checkIcon}>
+              <Icon name="check" type="feather" size={10} color="#fff" />
+            </View>
+            <Text style={styles.nameBadgeText}>{lastMarkedName}</Text>
+          </Animated.View>
+        )}
+      </View>
+
+      {/* ── Bottom sheet ─────────────────────────────────────────────────── */}
+      <View style={styles.bottomSheet}>
+        <View style={styles.sheetPill} />
+
+        {/* Header row */}
+        <View style={styles.sheetTitleRow}>
+          <View>
+            <Text style={styles.sheetTitle}>Attendance</Text>
+            <Text style={styles.sheetSubtitle}>{dateStr} · {timeStr}</Text>
+          </View>
+          <View style={styles.captureCount}>
+            <Text style={styles.captureCountNum}>{imagePaths.length}</Text>
+            <Text style={styles.captureCountLabel}>today</Text>
+          </View>
+        </View>
+
+        <View style={styles.divider} />
+
+        {/* Mode info card */}
+        <View style={[
+          styles.modeCard,
+          mode === 'punchIn' ? styles.modeCardIn : styles.modeCardOut,
+        ]}>
+          <View style={styles.modeCardHead}>
+            <View style={[
+              styles.modeIconWrap,
+              mode === 'punchIn' ? styles.modeIconWrapIn : styles.modeIconWrapOut,
+            ]}>
+              <Icon
+                name={mode === 'punchIn' ? 'log-in' : 'log-out'}
+                type="feather"
+                size={14}
+                color={mode === 'punchIn' ? '#22C55E' : '#F87171'}
+              />
+            </View>
+            <Text style={styles.modeCardTitle}>
+              {mode === 'punchIn' ? 'Auto Punch In Active' : 'Auto Punch Out Active'}
+            </Text>
+          </View>
+          <Text style={styles.modeCardSubtitle}>
+            {mode === 'punchIn'
+              ? 'Stand in front of the camera and attendance will be marked automatically.'
+              : 'Stand in front of the camera and logout will be marked automatically.'}
+          </Text>
+        </View>
+
+        {/* Auto-scan status bar */}
+        <View style={[styles.autoScanBar, {
+          borderColor: isScanning
+            ? 'rgba(34,197,94,0.18)'
+            : isCooldown
+            ? 'rgba(245,158,11,0.18)'
+            : 'rgba(255,255,255,0.05)',
+        }]}>
+          <Icon
+            name={isScanning ? 'radio' : isCooldown ? 'pause-circle' : 'circle'}
+            type="feather"
+            size={13}
+            color={isScanning ? '#22C55E' : isCooldown ? '#F59E0B' : '#4B5563'}
+          />
+          <Text style={[styles.autoScanText, {
+            color: isScanning ? '#22C55E' : isCooldown ? '#F59E0B' : '#4B5563',
+          }]}>
+            {isScanning
+              ? mode === 'punchIn'
+                ? 'Auto punch-in active — no need to press anything'
+                : 'Auto punch-out active — no need to press anything'
+              : isCooldown
+              ? 'Cooldown — resuming shortly…'
+              : 'Auto-scan paused'}
           </Text>
         </View>
       </View>
 
-      <TouchableOpacity
-        style={[styles.btnPrimary, (capturing || !cameraReady) && styles.btnPrimaryDisabled]}
-        onPress={handleCaptureImage}
-        activeOpacity={0.9}
-        disabled={capturing || !cameraReady}
-      >
-        {capturing ? (
-          <ActivityIndicator />
-        ) : (
-          <Icon name="camera" type="font-awesome" size={18} color="#FFF" />
-        )}
-        <Text style={styles.btnPrimaryText}>
-          {capturing ? 'Marking…' : 'Mark Attendance'}
-        </Text>
-      </TouchableOpacity>
-
-      <TouchableOpacity
-  style={[styles.btnPrimary, (loggingOut || capturing || !cameraReady) && styles.btnPrimaryDisabled, { marginTop: 12 }]}
-  onPress={handleLogout}
-  activeOpacity={0.9}
-  disabled={loggingOut || capturing || !cameraReady}
->
-  {loggingOut ? (
-    <ActivityIndicator />
-  ) : (
-    <Icon name="sign-out" type="font-awesome" size={18} color="#FFF" />
-  )}
-  <Text style={styles.btnPrimaryText}>
-    {loggingOut ? 'Logging out…' : 'Logout'}
-  </Text>
-</TouchableOpacity>
-
-      
-    </View>
-  </View>
-</View>
-  
-      {/* Universal Modal (global) */}
-      <UniversalModal
-        visible={uVisible}
-        {...uModal}
-        onRequestClose={() => setUVisible(false)}
-      />
+      <UniversalModal visible={uVisible} {...uModal} onRequestClose={() => setUVisible(false)} />
     </View>
   );
 };

@@ -19,6 +19,7 @@ import { navigationRef, navigate } from './src/navigation/navigationRef';
 import BootSplash from "react-native-bootsplash";
 import BrandOverlay from "./src/screens/Splash/BrandOverlay";
 import { requestInitialPermissionsOnce } from "./src/utils/requestInitialPermissions";
+import AttendanceModeScreen from './src/screens/AttendanceModeScreen/AttendanceModeScreen';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -34,18 +35,64 @@ const DarkNavTheme = {
     primary: '#0EA5E9',
   },
 };
+
+type SideMenuRoute = 'AttendanceMode' | 'Home' | 'AddEmployee';
 const Root = () => {
   const { open, closeDrawer } = useAppDrawer();
+  const [activeRoute, setActiveRoute] = useState<SideMenuRoute>('AttendanceMode');
+  const [homeMode, setHomeMode] = useState<'punchIn' | 'punchOut'>('punchIn');
 
   return (
   <>
-    <NavigationContainer ref={navigationRef} theme={DarkNavTheme}>
+    <NavigationContainer
+  ref={navigationRef}
+  theme={DarkNavTheme}
+  onReady={() => {
+    const currentRoute = navigationRef.getCurrentRoute();
+    const routeName = currentRoute?.name;
+
+    if (
+      routeName === 'AttendanceMode' ||
+      routeName === 'Home' ||
+      routeName === 'AddEmployee'
+    ) {
+      setActiveRoute(routeName);
+    }
+
+    if (routeName === 'Home') {
+      const params = currentRoute?.params as { mode?: 'punchIn' | 'punchOut' } | undefined;
+      if (params?.mode) {
+        setHomeMode(params.mode);
+      }
+    }
+  }}
+  onStateChange={() => {
+    const currentRoute = navigationRef.getCurrentRoute();
+    const routeName = currentRoute?.name;
+
+    if (
+      routeName === 'AttendanceMode' ||
+      routeName === 'Home' ||
+      routeName === 'AddEmployee'
+    ) {
+      setActiveRoute(routeName);
+    }
+
+    if (routeName === 'Home') {
+      const params = currentRoute?.params as { mode?: 'punchIn' | 'punchOut' } | undefined;
+      if (params?.mode) {
+        setHomeMode(params.mode);
+      }
+    }
+  }}
+>
       <Stack.Navigator
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: '#0B1220' },
         }}
       >
+         <Stack.Screen name="AttendanceMode" component={AttendanceModeScreen} />
         <Stack.Screen name="Home" component={HomeScreen} />
         <Stack.Screen name="Dashboard" component={DashboardScreen} />
         <Stack.Screen name="AddEmployee" component={AddEmployeeScreen} />
@@ -54,16 +101,21 @@ const Root = () => {
     </NavigationContainer>
 
     {/* ✅ Global drawer must be AFTER navigator so it overlays all screens */}
-    <SideMenu
+   <SideMenu
   visible={open}
   onClose={closeDrawer}
-  onNavigateHome={() => {
+  activeRoute={activeRoute}
+  onNavigateAttendanceMode={() => {
     closeDrawer();
-    navigate('Home');
+    navigate('AttendanceMode');
   }}
+ onNavigateHome={() => {
+  closeDrawer();
+  navigate('Home', { mode: homeMode });
+}}
   onNavigateAddEmployee={() => {
     closeDrawer();
-    navigate('AddEmployee', {}); // ✅ if AddEmployee params require object
+    navigate('AddEmployee', {});
   }}
 />
   </>

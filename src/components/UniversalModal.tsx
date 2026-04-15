@@ -6,11 +6,16 @@ import {
   TouchableOpacity,
   StyleSheet,
   Platform,
+  Animated,
+  Easing,
   AccessibilityInfo,
   findNodeHandle,
   AccessibilityRole,
+  Dimensions,
 } from 'react-native';
 import { Icon } from 'react-native-elements';
+
+const { width: W } = Dimensions.get('window');
 
 type ModalKind = 'info' | 'success' | 'warning' | 'error' | 'confirm';
 
@@ -27,45 +32,77 @@ export type UniversalModalProps = {
   title?: string;
   message?: string;
   children?: React.ReactNode;
-
   primaryButton?: ButtonDef;
   secondaryButton?: ButtonDef;
-
   dismissible?: boolean;
   onRequestClose?: () => void;
-
-  theme?: Partial<typeof defaultTheme>;
 };
 
-const defaultTheme = {
-  // Dark theme to match your dashboard
-  overlay: 'rgba(2,6,12,0.55)',
-  cardBg: '#0F172A',
-  cardBorder: '#1E293B',
-  title: '#E5E7EB',
-  text: '#94A3B8',
-  // accents
-  primaryBg: '#7DD3FC',
-  primaryText: '#0B1220',
-  secondaryBg: 'transparent',
-  secondaryText: '#E5E7EB',
-  secondaryBorder: '#2A3446',
-  destructiveBg: '#EF4444',
-  destructiveText: '#0B1220',
-  // icon tints
-  info: '#93C5FD',
-  success: '#22C55E',
-  warning: '#F59E0B',
-  error: '#EF4444',
+// ─── Per-kind visual config ──────────────────────────────────────────────────
+
+const KIND_CONFIG: Record<ModalKind, {
+  iconName: string;
+  iconType: string;
+  accent: string;       // primary brand color
+  accentDim: string;    // muted tint for bg glow
+  accentBand: string;   // top band background
+  bandText: string;     // text on band
+  btnBg: string;
+  btnText: string;
+}> = {
+  success: {
+    iconName: 'check-circle',
+    iconType: 'feather',
+    accent: '#22C55E',
+    accentDim: 'rgba(34,197,94,0.12)',
+    accentBand: '#14532D',
+    bandText: '#BBF7D0',
+    btnBg: '#16A34A',
+    btnText: '#F0FDF4',
+  },
+  error: {
+    iconName: 'x-circle',
+    iconType: 'feather',
+    accent: '#EF4444',
+    accentDim: 'rgba(239,68,68,0.12)',
+    accentBand: '#7F1D1D',
+    bandText: '#FECACA',
+    btnBg: '#DC2626',
+    btnText: '#FEF2F2',
+  },
+  warning: {
+    iconName: 'alert-triangle',
+    iconType: 'feather',
+    accent: '#F59E0B',
+    accentDim: 'rgba(245,158,11,0.12)',
+    accentBand: '#78350F',
+    bandText: '#FDE68A',
+    btnBg: '#D97706',
+    btnText: '#FFFBEB',
+  },
+  info: {
+    iconName: 'info',
+    iconType: 'feather',
+    accent: '#3B82F6',
+    accentDim: 'rgba(59,130,246,0.12)',
+    accentBand: '#1E3A5F',
+    bandText: '#BFDBFE',
+    btnBg: '#2563EB',
+    btnText: '#EFF6FF',
+  },
+  confirm: {
+    iconName: 'help-circle',
+    iconType: 'feather',
+    accent: '#A855F7',
+    accentDim: 'rgba(168,85,247,0.12)',
+    accentBand: '#3B0764',
+    bandText: '#E9D5FF',
+    btnBg: '#7C3AED',
+    btnText: '#F5F3FF',
+  },
 };
 
-const kindIcon: Record<ModalKind, { name: string; type?: string }> = {
-  info:    { name: 'info-circle', type: 'font-awesome' },
-  success: { name: 'check-circle', type: 'font-awesome' },
-  warning: { name: 'exclamation-triangle', type: 'font-awesome' },
-  error:   { name: 'times-circle', type: 'font-awesome' },
-  confirm: { name: 'help-circle', type: 'feather' },
-};
+// ─── Component ───────────────────────────────────────────────────────────────
 
 const UniversalModal: React.FC<UniversalModalProps> = ({
   visible,
@@ -77,19 +114,53 @@ const UniversalModal: React.FC<UniversalModalProps> = ({
   secondaryButton,
   dismissible = true,
   onRequestClose,
-  theme,
 }) => {
-  const t = { ...defaultTheme, ...(theme || {}) };
-  const cardRef = useRef<View>(null);
+  const cfg = KIND_CONFIG[kind];
 
-  // Use 'alert' role only for critical/dismissal-blocking cases
+  const scaleAnim   = useRef(new Animated.Value(0.82)).current;
+  const opacityAnim = useRef(new Animated.Value(0)).current;
+  const iconScale   = useRef(new Animated.Value(0)).current;
+  const cardRef     = useRef<View>(null);
+
   const a11yRole: AccessibilityRole | undefined =
     kind === 'error' || kind === 'warning' || kind === 'confirm' ? 'alert' : undefined;
 
   useEffect(() => {
-    if (visible && cardRef.current) {
-      const tag = findNodeHandle(cardRef.current);
-      if (tag) AccessibilityInfo.setAccessibilityFocus(tag);
+    if (visible) {
+      // Card spring-in
+      Animated.parallel([
+        Animated.spring(scaleAnim, {
+          toValue: 1,
+          useNativeDriver: true,
+          tension: 80,
+          friction: 8,
+        }),
+        Animated.timing(opacityAnim, {
+          toValue: 1,
+          duration: 220,
+          useNativeDriver: true,
+          easing: Easing.out(Easing.ease),
+        }),
+      ]).start();
+
+      // Icon bounces in slightly later
+      setTimeout(() => {
+        Animated.spring(iconScale, {
+          toValue: 1,
+          useNativeDriver: true,
+          tension: 100,
+          friction: 6,
+        }).start();
+      }, 120);
+
+      if (cardRef.current) {
+        const tag = findNodeHandle(cardRef.current);
+        if (tag) AccessibilityInfo.setAccessibilityFocus(tag);
+      }
+    } else {
+      scaleAnim.setValue(0.82);
+      opacityAnim.setValue(0);
+      iconScale.setValue(0);
     }
   }, [visible]);
 
@@ -97,27 +168,22 @@ const UniversalModal: React.FC<UniversalModalProps> = ({
     <Modal
       visible={visible}
       transparent
-      animationType="fade"
+      animationType="none"
       statusBarTranslucent
       onRequestClose={onRequestClose}
     >
-      <View
-        style={[styles.overlay, { backgroundColor: t.overlay }]}
-        accessibilityLabel={title || kind}
-      >
+      <Animated.View style={[styles.overlay, { opacity: opacityAnim }]}>
+        {/* Scrim tap-to-dismiss */}
         <TouchableOpacity
           accessible={false}
           activeOpacity={1}
-          style={styles.scrim}
+          style={StyleSheet.absoluteFill}
           onPress={dismissible ? onRequestClose : undefined}
         />
 
-        <View
+        <Animated.View
+          style={[styles.card, { transform: [{ scale: scaleAnim }] }]}
           ref={cardRef}
-          style={[
-            styles.card,
-            { backgroundColor: t.cardBg, borderColor: t.cardBorder },
-          ]}
           accessibilityRole={a11yRole}
           accessible
           accessibilityViewIsModal
@@ -125,147 +191,236 @@ const UniversalModal: React.FC<UniversalModalProps> = ({
           accessibilityLabel={title}
           accessibilityHint={primaryButton?.text ? `Action: ${primaryButton.text}` : undefined}
         >
-          <View style={styles.header}>
-            <View style={styles.iconWrap}>
-              <Icon
-                {...kindIcon[kind]}
-                size={28}
-                color={
-                  kind === 'success'
-                    ? t.success
-                    : kind === 'warning'
-                    ? t.warning
-                    : kind === 'error'
-                    ? t.error
-                    : kind === 'confirm'
-                    ? t.info
-                    : t.info
-                }
-              />
-            </View>
-            {!!title && <Text style={[styles.title, { color: t.title }]}>{title}</Text>}
+          {/* ── Coloured top band ── */}
+          <View style={[styles.band, { backgroundColor: cfg.accentBand }]}>
+            {/* Decorative circles */}
+            <View style={[styles.bandCircle, styles.bandCircleL, { backgroundColor: cfg.accent, opacity: 0.15 }]} />
+            <View style={[styles.bandCircle, styles.bandCircleR, { backgroundColor: cfg.accent, opacity: 0.10 }]} />
+
+            {/* Big icon */}
+            <Animated.View style={[styles.iconOuter, { backgroundColor: cfg.accentDim, borderColor: cfg.accent, transform: [{ scale: iconScale }] }]}>
+              <View style={[styles.iconInner, { backgroundColor: cfg.accent + '33' }]}>
+                <Icon
+                  name={cfg.iconName}
+                  type={cfg.iconType}
+                  size={38}
+                  color={cfg.accent}
+                />
+              </View>
+            </Animated.View>
+
+            {/* Title on band */}
+            {!!title && (
+              <Text style={[styles.bandTitle, { color: cfg.bandText }]} numberOfLines={2}>
+                {title}
+              </Text>
+            )}
           </View>
 
+          {/* ── Body ── */}
           <View style={styles.body}>
             {children ? (
               children
             ) : !!message ? (
-              <Text style={[styles.message, { color: t.text }]}>{message}</Text>
+              <Text style={styles.message}>{message}</Text>
             ) : null}
           </View>
 
+          {/* ── Footer buttons ── */}
           {(primaryButton || secondaryButton) && (
             <View style={styles.footer}>
               {secondaryButton && (
-                <ModalButton {...secondaryButton} theme={t} defaultVariant="secondary" />
+                <ModalButton
+                  {...secondaryButton}
+                  accent={cfg.accent}
+                  defaultVariant="secondary"
+                  btnBg={cfg.btnBg}
+                  btnText={cfg.btnText}
+                />
               )}
               {primaryButton && (
-                <ModalButton {...primaryButton} theme={t} defaultVariant="primary" />
+                <ModalButton
+                  {...primaryButton}
+                  accent={cfg.accent}
+                  defaultVariant="primary"
+                  btnBg={cfg.btnBg}
+                  btnText={cfg.btnText}
+                />
               )}
             </View>
           )}
-        </View>
-      </View>
+
+          {/* Single dismiss button if no buttons passed */}
+          {!primaryButton && !secondaryButton && (
+            <TouchableOpacity
+              style={[styles.dismissBtn, { backgroundColor: cfg.btnBg }]}
+              onPress={onRequestClose}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+            >
+              <Text style={[styles.dismissBtnText, { color: cfg.btnText }]}>Got it</Text>
+            </TouchableOpacity>
+          )}
+        </Animated.View>
+      </Animated.View>
     </Modal>
   );
 };
 
+// ─── ModalButton ─────────────────────────────────────────────────────────────
+
 const ModalButton: React.FC<
-  ButtonDef & { theme: typeof defaultTheme; defaultVariant: 'primary' | 'secondary' }
-> = ({ text, onPress, variant, theme: t, testID, defaultVariant }) => {
+  ButtonDef & {
+    accent: string;
+    defaultVariant: 'primary' | 'secondary';
+    btnBg: string;
+    btnText: string;
+  }
+> = ({ text, onPress, variant, testID, defaultVariant, accent, btnBg, btnText }) => {
   const v = variant || defaultVariant;
-  const isDestructive = v === 'destructive';
-  const bg =
-    v === 'primary'
-      ? t.primaryBg
-      : isDestructive
-      ? t.destructiveBg
-      : t.secondaryBg;
-  const color =
-    v === 'primary'
-      ? t.primaryText
-      : isDestructive
-      ? t.destructiveText
-      : t.secondaryText;
-  const borderColor = v === 'secondary' ? t.secondaryBorder : 'transparent';
+
+  const bg          = v === 'primary' ? btnBg : v === 'destructive' ? '#DC2626' : 'transparent';
+  const textColor   = v === 'primary' ? btnText : v === 'destructive' ? '#FEF2F2' : '#9CA3AF';
+  const borderColor = v === 'secondary' ? 'rgba(255,255,255,0.12)' : 'transparent';
 
   return (
     <TouchableOpacity
       testID={testID}
       accessibilityRole="button"
-      activeOpacity={0.9}
+      activeOpacity={0.88}
       onPress={onPress}
-      style={[styles.btn, { backgroundColor: bg, borderColor }]}
+      style={[styles.btn, { backgroundColor: bg, borderColor, flex: v === 'primary' ? 1 : undefined }]}
     >
-      <Text style={[styles.btnText, { color }]}>{text}</Text>
+      <Text style={[styles.btnText, { color: textColor }]}>{text}</Text>
     </TouchableOpacity>
   );
 };
 
+// ─── Styles ──────────────────────────────────────────────────────────────────
+
 const styles = StyleSheet.create({
   overlay: {
     flex: 1,
-    paddingHorizontal: 22,
-    paddingVertical: 28,
+    backgroundColor: 'rgba(2,6,12,0.75)',
     justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 24,
   },
-  scrim: {
-    ...StyleSheet.absoluteFillObject,
-  },
+
   card: {
-    borderRadius: 20,
+    width: '100%',
+    maxWidth: 360,
+    backgroundColor: '#0D1117',
+    borderRadius: 24,
+    overflow: 'hidden',
     borderWidth: 1,
-    padding: 18,
+    borderColor: 'rgba(255,255,255,0.07)',
     shadowColor: '#000',
-    shadowOpacity: Platform.select({ ios: 0.25, android: 0.35 }) as number,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 14 },
-    elevation: 12,
+    shadowOpacity: Platform.select({ ios: 0.5, android: 0.6 }) as number,
+    shadowRadius: 32,
+    shadowOffset: { width: 0, height: 20 },
+    elevation: 24,
   },
-  header: {
-    flexDirection: 'row',
+
+  // ── Band ──
+  band: {
     alignItems: 'center',
-    gap: 12,
-    marginBottom: 8,
+    paddingTop: 36,
+    paddingBottom: 28,
+    paddingHorizontal: 24,
+    overflow: 'hidden',
+    position: 'relative',
   },
-  iconWrap: {
-    width: 36,
-    height: 36,
+  bandCircle: {
+    position: 'absolute',
     borderRadius: 999,
+  },
+  bandCircleL: {
+    width: 160,
+    height: 160,
+    top: -60,
+    left: -50,
+  },
+  bandCircleR: {
+    width: 120,
+    height: 120,
+    bottom: -40,
+    right: -30,
+  },
+  iconOuter: {
+    width: 86,
+    height: 86,
+    borderRadius: 43,
+    borderWidth: 2,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(148,163,184,0.08)',
+    marginBottom: 16,
   },
-  title: {
-    fontSize: 18,
-    fontWeight: '900',
-    letterSpacing: 0.2,
+  iconInner: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
+  bandTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    textAlign: 'center',
+    letterSpacing: -0.3,
+    lineHeight: 26,
+  },
+
+  // ── Body ──
   body: {
-    marginTop: 8,
-    marginBottom: 14,
+    paddingHorizontal: 22,
+    paddingTop: 16,
+    paddingBottom: 4,
   },
   message: {
     fontSize: 14,
-    fontWeight: '700',
-    lineHeight: 20,
+    color: '#94A3B8',
+    lineHeight: 22,
+    fontWeight: '500',
+    textAlign: 'center',
   },
+
+  // ── Footer ──
   footer: {
     flexDirection: 'row',
     gap: 10,
-    justifyContent: 'flex-end',
+    paddingHorizontal: 22,
+    paddingTop: 18,
+    paddingBottom: 22,
   },
   btn: {
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderRadius: 14,
-    borderWidth: 1.5,
-    minWidth: 110,
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: 16,
+    borderWidth: 1,
     alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 90,
   },
   btnText: {
-    fontSize: 13,
-    fontWeight: '900',
+    fontSize: 14,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+
+  // Single dismiss
+  dismissBtn: {
+    marginHorizontal: 22,
+    marginTop: 18,
+    marginBottom: 22,
+    paddingVertical: 15,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dismissBtnText: {
+    fontSize: 15,
+    fontWeight: '800',
     letterSpacing: 0.3,
   },
 });
